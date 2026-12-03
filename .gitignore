@@ -19,3 +19,11 @@ __pycache__/
 *.ckpt
 *.safetensors
 checkpoints/
+
+# Restored caches and local environments
+/outputs/
+/.venv-*/
+/submodules/sam3/
+/submodules/sam-3d-objects/
+/submodules/haptic/
+/submodules/FoundationPose/

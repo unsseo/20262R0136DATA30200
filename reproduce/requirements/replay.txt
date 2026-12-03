@@ -1,0 +1,7 @@
+numpy==2.2.6
+scipy==1.15.3
+pillow==12.3.0
+open3d==0.20.0
+smplx==0.1.28
+trimesh==5.2.2
+ninja==1.13.2

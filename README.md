@@ -551,3 +551,7 @@ Interaction is evaluated between **your** hand and **your** object exactly as su
 |---|---|
 | **Leaderboard** | `results.zip` ([§6](#6-leaderboard)) |
 | **LMS** | `report.pdf`, `main.zip` (zip only the `main/` folder) |
+
+## Reproduction
+
+See [the Linux setup and cache restore guide](reproduce/README.md).
