@@ -1,0 +1,24 @@
+# One configuration for all videos. Per-video entries are only the manual inputs the
+# README allows: the SAM3 text prompt for the target object, and (optionally) the frame
+# given to SAM 3D. When `sam3d_frame` is null, the frame with the largest object mask that
+# the hand does not touch is used.
+
+videos:
+  easy_01:   {prompt: "orange box",      sam3d_frame: null}
+  easy_02:   {prompt: "ping pong paddle", sam3d_frame: 170}  # frame chosen by hand earlier (allowed)
+  normal_01: {prompt: "small white box", sam3d_frame: null}
+  normal_02: {prompt: "blue box",        sam3d_frame: null}
+  hard_01:   {prompt: "white box",       sam3d_frame: null}
+  hard_02:   {prompt: "blue tool",       sam3d_frame: null}
+
+# Python environment per stage (relative to the project root)
+envs:
+  sam3: .venv-sam3/bin/python
+  sam3d: .venv-sam3d/bin/python
+  moge: .venv-moge/bin/python
+  haptic: .venv-haptic/bin/python
+  fpose: .venv-fpose/bin/python
+
+# Hand masks: "per_frame" (main/segment_hand.py) or "tracking" (main/track_hand.py);
+# both write outputs/sam3_hand/<video>/.
+hand_mask: tracking
