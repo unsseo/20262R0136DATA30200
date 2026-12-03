@@ -192,6 +192,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", default="easy_02")
     ap.add_argument("--mesh-frame", type=int, required=True)
+    ap.add_argument("--freeze-joint-object-depth", action="store_true",
+                    help="keep the object depth from the object-only stage during joint refinement")
     for k, v in DEFAULTS.items():
         ap.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=v)
     a = ap.parse_args()
@@ -449,7 +451,10 @@ def main():
         return (lo + lh + a.pen * lp + a.contact * lc + a.order * lord + a.grasp * lg,
                 {"pen": lp.item(), "con": lc.item(), "ord": lord.item(), "grasp": lg.item(),
                  "osil": so_.item(), "hsil": sh_.item()})
-    run_stage("joint", [c_ht, c_hp, c_oz] if Kc < F else [h_t, h_p, c_oz], stage3, full=bool(a.full_batch))
+    joint_params = [c_ht, c_hp] if Kc < F else [h_t, h_p]
+    if not a.freeze_joint_object_depth:
+        joint_params.append(c_oz)
+    run_stage("joint", joint_params, stage3, full=bool(a.full_batch))
     report["after_joint"] = evaluate()
     print("after joint", report["after_joint"], flush=True)
 

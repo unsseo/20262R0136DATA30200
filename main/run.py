@@ -100,13 +100,14 @@ def run_all(videos, cfg, force):
             sh(envs["sam3d"], "scale_object.py", "--video", v, "--frame", f)
 
     print("== stage 8-10: HaPTIC, FoundationPose, post-optimization", flush=True)
+    joint_depth_args = ["--freeze-joint-object-depth"] if cfg.get("freeze_joint_object_depth") else []
     for v, f in frames.items():
         hand_info = out / "haptic" / v / "hand_info.json"
         if force or not hand_info.exists() or "moge" not in json.loads(hand_info.read_text())["intrinsics_source"]:
             sh(envs["haptic"], "run_haptic.py", "--video", v, "--intrinsics", out / "moge" / v / "intrinsics.json")
         if not done(out / "fpose" / v / "poses.npy"):
             sh(envs["fpose"], "track_pose.py", "--video", v, "--mesh-frame", f)
-        sh(envs["fpose"], "optimize_hoi.py", "--video", v, "--mesh-frame", f)
+        sh(envs["fpose"], "optimize_hoi.py", "--video", v, "--mesh-frame", f, *joint_depth_args)
 
 
 def main():

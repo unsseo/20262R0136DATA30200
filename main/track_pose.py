@@ -14,8 +14,8 @@ pixels ignored). When the mask is lost the last pose is kept. Fast motion: when 
 drops below --refine-iou the frame is refined again with --refine-iter iterations (kept if
 the IoU improves). It is re-registered only when the IoU falls below --reinit-iou or below
 --reinit-rel x the median IoU of the last 15 frames (an absolute bar would fire on every
-frame for objects whose mesh never reaches it), and the new pose is kept only if it gains
---reinit-gain IoU, so near-symmetric flipped hypotheses do not replace the tracked pose.
+frame for objects whose mesh never reaches it). Recovery candidates must improve IoU
+and stay within the rotation and translation limits from the previous frame in tracking order.
 
 Output: outputs/fpose/<video>/poses.npy  (F,4,4) object->camera for the GLB vertices
         outputs/fpose/<video>/track_info.json
@@ -79,6 +79,23 @@ def candidate_score(pts, pose, K, depth, mask, hand, w_depth=0.3, depth_scale=0.
     return s_iou - w_depth * min(err / depth_scale, 1.0), s_iou, err
 
 
+def select_recovery_candidate(candidates, scores, previous_pose, min_iou, max_deg, max_m):
+    """Return the best admissible candidate and its motion from the previous pose."""
+    rotations = candidates[:, :3, :3]
+    relative = previous_pose[:3, :3].T @ rotations
+    cosine = (np.trace(relative, axis1=1, axis2=2) - 1) / 2
+    angles = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+    distances = np.linalg.norm(candidates[:, :3, 3] - previous_pose[:3, 3], axis=1)
+    eligible = np.flatnonzero(
+        (scores[:, 1] > min_iou) & (angles <= max_deg) & (distances <= max_m)
+    )
+    if not len(eligible):
+        return None
+    ranking = scores[:, 0] - 0.10 * angles / max_deg - 0.05 * distances / max_m
+    best = int(eligible[np.argmax(ranking[eligible])])
+    return best, float(angles[best]), float(distances[best])
+
+
 def untouched_largest_frame(video, F, min_mask, margin=3):
     best, best_px = None, -1
     for t in range(F):
@@ -105,6 +122,10 @@ def main():
                    help="also re-register below this fraction of the recent median IoU")
     p.add_argument("--reinit-gain", type=float, default=0.05,
                    help="a re-registration must improve the IoU by this much to be kept")
+    p.add_argument("--reinit-max-deg", type=float, default=60.0,
+                   help="largest recovery rotation from the previous tracked frame, in degrees")
+    p.add_argument("--reinit-max-m", type=float, default=0.12,
+                   help="largest recovery translation from the previous tracked frame, in meters")
     p.add_argument("--refine-iou", type=float, default=0.75,
                    help="below this IoU the tracked frame is refined again with --refine-iter")
     p.add_argument("--refine-iter", type=int, default=6)
@@ -112,6 +133,8 @@ def main():
     p.add_argument("--topk", type=int, default=20, help="registration candidates re-scored")
     p.add_argument("--start", default="auto", help="'auto' (largest untouched object) or a frame index")
     a = p.parse_args()
+    if not (0 < a.reinit_max_deg <= 180 and np.isfinite(a.reinit_max_m) and a.reinit_max_m > 0):
+        p.error("recovery limits must be positive and the rotation limit must be at most 180 degrees")
 
     os.chdir(FPOSE)
     sys.path.insert(0, str(FPOSE))
@@ -157,19 +180,32 @@ def main():
         start = int(a.start)
     reg_log = []
 
-    def register_best(t, rgb, depth, mask, hand):
+    def register_best(t, rgb, depth, mask, hand, previous_pose=None, min_iou=None):
         """FoundationPose register, then re-rank its refined hypotheses with our own score
         (the synthetic-trained scorer can prefer flipped/symmetric poses on real HOI frames)."""
         est.register(K=K, rgb=rgb, depth=depth, ob_mask=mask, iteration=a.est_iter)
         tf = est.get_tf_to_centered_mesh()
         n = min(a.topk, len(est.poses))
-        cands = [(est.poses[i] @ tf).data.cpu().numpy() for i in range(n)]
-        scored = [candidate_score(surf, c, K, depth, mask, hand) for c in cands]
-        best = int(np.argmax([sc[0] for sc in scored]))
+        cands = np.stack([(est.poses[i] @ tf).data.cpu().numpy() for i in range(n)])
+        scored = np.array([candidate_score(surf, c, K, depth, mask, hand) for c in cands])
+        motion = {}
+        if previous_pose is None:
+            best = int(np.argmax(scored[:, 0]))
+        else:
+            selection = select_recovery_candidate(
+                cands, scored, previous_pose, min_iou, a.reinit_max_deg, a.reinit_max_m
+            )
+            if selection is None:
+                reg_log.append({"frame": int(t), "chosen_fp_rank": None,
+                                "reason": "no candidate met IoU and motion limits"})
+                return None
+            best, angle, distance = selection
+            motion = {"rotation_step_deg": round(angle, 2), "translation_step_m": round(distance, 4)}
         est.pose_last = est.poses[best].clone()
         reg_log.append({"frame": int(t), "chosen_fp_rank": best, "score": round(scored[best][0], 4),
                         "iou": round(scored[best][1], 4), "depth_err_m": round(scored[best][2], 4),
-                        "fp_top1_iou": round(scored[0][1], 4), "fp_top1_depth_err_m": round(scored[0][2], 4)})
+                        "fp_top1_iou": round(scored[0][1], 4), "fp_top1_depth_err_m": round(scored[0][2], 4),
+                        **motion})
         return cands[best]
 
     poses = np.zeros((F, 4, 4))
@@ -201,8 +237,10 @@ def main():
                 level = float(np.median(recent)) if recent else 1.0
                 if ious[t] < a.reinit_iou or ious[t] < a.reinit_rel * level:
                     tracked_last = est.pose_last.clone()
-                    cand = register_best(t, rgb, depth, mask, hand)
-                    if iou(project_mask(surf, cand, K, H, W), mask, hand) > ious[t] + a.reinit_gain:
+                    cand = register_best(t, rgb, depth, mask, hand,
+                                         previous_pose=poses[order[k - 1]],
+                                         min_iou=ious[t] + a.reinit_gain)
+                    if cand is not None:
                         pose, st = cand, "reregister"
                     else:
                         est.pose_last = tracked_last  # keep tracking from the tracked pose
