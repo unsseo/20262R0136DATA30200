@@ -152,6 +152,70 @@ def select_recovery_candidate(candidates, scores, previous_pose, min_iou, max_de
     return best, float(angles[best]), float(distances[best])
 
 
+class ColorScorer:
+    """Correlation between the mesh vertex colors seen through each pixel and the frame (Lab).
+
+    Silhouette IoU cannot tell apart poses of near-symmetric objects (a box turned about its long
+    axis keeps the same outline); the printed texture can. Pixels of the hand are excluded."""
+
+    def __init__(self, mesh, K, stride=2):
+        import cv2
+        import open3d as o3d
+        self.o3d, self.cv2 = o3d, cv2
+        self.faces = np.asarray(mesh.faces, dtype=np.uint32)
+        rgb = np.asarray(mesh.visual.vertex_colors[:, :3], dtype=np.uint8)
+        self.colors = cv2.cvtColor(rgb[None], cv2.COLOR_RGB2LAB)[0].astype(np.float32)
+        self.scene = o3d.t.geometry.RaycastingScene()
+        self.scene.add_triangles(o3d.core.Tensor(np.asarray(mesh.vertices, dtype=np.float32)),
+                                 o3d.core.Tensor(self.faces))
+        self.K, self.stride = K, stride
+        self.vertices = np.asarray(mesh.vertices, dtype=np.float64)
+        self.seen = None
+
+    def observe(self, pose, tol=0.003):
+        """Keep only vertices visible with this pose: SAM 3D invents the colors of the hidden side."""
+        R, t = pose[:3, :3], pose[:3, 3]
+        origin = -t @ R
+        ray = self.vertices - origin
+        dist = np.linalg.norm(ray, axis=1)
+        rays = np.column_stack((np.broadcast_to(origin, ray.shape), ray / dist[:, None])).astype(np.float32)
+        hit = self.scene.cast_rays(self.o3d.core.Tensor(rays))["t_hit"].numpy()
+        self.seen = np.abs(hit - dist) < tol
+
+    def lab(self, rgb):
+        return self.cv2.cvtColor(rgb, self.cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    def __call__(self, lab, mask, hand, pose, min_pixels=50):
+        H, W = mask.shape
+        y, x = np.mgrid[0:H:self.stride, 0:W:self.stride]
+        keep = (mask & ~hand)[y, x].ravel()
+        if keep.sum() < min_pixels:
+            return None
+        xs, ys = x.ravel()[keep], y.ravel()[keep]
+        R, t = pose[:3, :3], pose[:3, 3]
+        d = np.column_stack(((xs - self.K[0, 2]) / self.K[0, 0], (ys - self.K[1, 2]) / self.K[1, 1],
+                             np.ones(len(xs)))) @ R
+        rays = np.column_stack((np.broadcast_to(-t @ R, d.shape), d)).astype(np.float32)
+        hit = self.scene.cast_rays(self.o3d.core.Tensor(rays))
+        ok = np.isfinite(hit["t_hit"].numpy())
+        if self.seen is not None:
+            ok[ok] = self.seen[self.faces[hit["primitive_ids"].numpy()[ok]]].all(1)
+        if ok.sum() < min_pixels:
+            return None
+        tri = self.faces[hit["primitive_ids"].numpy()[ok]]
+        u, v = hit["primitive_uvs"].numpy()[ok].T
+        c = ((1 - u - v)[:, None] * self.colors[tri[:, 0]] + u[:, None] * self.colors[tri[:, 1]]
+             + v[:, None] * self.colors[tri[:, 2]])
+        o = lab[ys[ok], xs[ok]]
+        r = []
+        for k in range(3):
+            a, b = c[:, k] - c[:, k].mean(), o[:, k] - o[:, k].mean()
+            den = np.sqrt((a * a).sum() * (b * b).sum())
+            if den > 1e-6:
+                r.append(float((a * b).sum() / den))
+        return float(np.mean(r)) if r else None
+
+
 def untouched_largest_frame(video, F, min_mask, margin=3):
     best, best_px = None, -1
     for t in range(F):
@@ -217,6 +281,13 @@ def main():
                    help="reject re-registration candidates inconsistent with tracked RGB features")
     p.add_argument("--rgb-penalty-weight", type=float, default=0.0,
                    help="use a bounded RGB ranking penalty instead of rejection when positive")
+    p.add_argument("--color-check-every", type=int, default=0,
+                   help="every N tracked frames, compare the tracked pose with fresh registration "
+                        "hypotheses by mesh-color agreement (0 = off)")
+    p.add_argument("--color-gain", type=float, default=0.25,
+                   help="color correlation a hypothesis must add over the tracked pose to replace it")
+    p.add_argument("--color-iou-tol", type=float, default=0.03,
+                   help="largest silhouette IoU loss allowed for a color-based replacement")
     a = p.parse_args()
     if not np.isfinite(a.rgb_penalty_weight) or a.rgb_penalty_weight < 0:
         p.error("--rgb-penalty-weight must be finite and nonnegative")
@@ -280,7 +351,8 @@ def main():
         start = int(a.start)
     reg_log = []
 
-    def register_best(t, rgb, depth, mask, hand, previous_pose=None, min_iou=None, correspondence=None, tracked_pose=None):
+    def register_best(t, rgb, depth, mask, hand, previous_pose=None, min_iou=None, correspondence=None, tracked_pose=None,
+                      raw_hand=None):
         """FoundationPose register, then re-rank its refined hypotheses with our own score
         (the synthetic-trained scorer can prefer flipped/symmetric poses on real HOI frames)."""
         est.register(K=K, rgb=rgb, depth=depth, ob_mask=mask, iteration=a.est_iter)
@@ -302,6 +374,21 @@ def main():
                 used_frames.append(other)
             best = int(np.argmax(score_sum))
             motion = {"initial_score_frames": used_frames}
+            if scorer is not None:
+                # Same color rule as during tracking: a hypothesis with nearly the same silhouette
+                # replaces the shape-based choice only when its colors agree clearly better. The
+                # mesh comes from this frame, so every visible vertex color was observed here.
+                lab = scorer.lab(rgb)
+                colors = [scorer(lab, mask, hand if raw_hand is None else raw_hand, c) for c in cands]
+                base = colors[best]
+                options = [i for i, c in enumerate(colors)
+                           if c is not None and base is not None and c >= base + a.color_gain
+                           and scored[i, 1] >= scored[best, 1] - a.color_iou_tol]
+                motion.update(initial_shape_choice=best,
+                              initial_color=None if base is None else round(base, 3))
+                if options:
+                    best = max(options, key=lambda i: colors[i])
+                    motion.update(initial_color_choice=best, initial_color_after=round(colors[best], 3))
         else:
             rgb_ok = True
             rgb_cost = np.zeros(len(cands))
@@ -337,6 +424,41 @@ def main():
                         **motion})
         return cands[best]
 
+    scorer = ColorScorer(mesh, K) if a.color_check_every > 0 else None
+    color_log = []
+
+    def color_check(t, rgb, depth, mask, hand, pose, tracked_iou):
+        """Replace a tracked pose by a registration hypothesis whose mesh colors agree clearly better."""
+        lab = scorer.lab(rgb)
+        base = scorer(lab, mask, hand, pose)
+        if base is None:
+            return None
+        tracked_last = est.pose_last.clone()
+        est.register(K=K, rgb=rgb, depth=depth, ob_mask=mask, iteration=a.est_iter)
+        tf = est.get_tf_to_centered_mesh()
+        n = min(a.topk, len(est.poses))
+        cands = np.stack([(est.poses[i] @ tf).data.cpu().numpy() for i in range(n)])
+        best = None
+        for i, c in enumerate(cands):
+            c_iou = iou(project_mask(surf, c, K, H, W), mask, hand)
+            if c_iou < tracked_iou - a.color_iou_tol:
+                continue
+            color = scorer(lab, mask, hand, c)
+            if color is not None and color >= base + a.color_gain and (best is None or color > best[1]):
+                best = (i, color, c_iou)
+        entry = {"frame": int(t), "tracked_color": round(base, 3), "tracked_iou": round(tracked_iou, 3)}
+        if best is None:
+            est.pose_last = tracked_last
+            color_log.append({**entry, "replaced": False})
+            return None
+        i, color, c_iou = best
+        rel = pose[:3, :3].T @ cands[i][:3, :3]
+        angle = float(np.degrees(np.arccos(np.clip((np.trace(rel) - 1) / 2, -1, 1))))
+        est.pose_last = est.poses[i].clone()
+        color_log.append({**entry, "replaced": True, "color": round(color, 3), "iou": round(c_iou, 3),
+                          "rotation_change_deg": round(angle, 1)})
+        return cands[i]
+
     poses = np.zeros((F, 4, 4))
     status = [""] * F
     ious = np.zeros(F)
@@ -346,8 +468,10 @@ def main():
             rgb, depth, mask, hand, raw_hand = load(t)
             observation = (rgb, mask, raw_hand)
             if k == 0:
-                pose = register_best(t, rgb, depth, mask, hand)
+                pose = register_best(t, rgb, depth, mask, hand, raw_hand=raw_hand)
                 st = "register"
+                if scorer is not None and scorer.seen is None:
+                    scorer.observe(pose)  # colors are trusted only on the side seen at the start frame
             elif mask_px[t] < a.min_mask:
                 pose, st = poses[order[k - 1]], "hold"  # object not visible: keep last pose
             else:
@@ -379,6 +503,10 @@ def main():
                     else:
                         est.pose_last = tracked_last  # keep tracking from the tracked pose
                         st = "track_kept"
+                if scorer is not None and st != "reregister" and k % a.color_check_every == 0:
+                    cand = color_check(t, rgb, depth, mask, raw_hand, pose, ious[t])
+                    if cand is not None:
+                        pose, st = cand, "color_reregister"
             if mask_px[t] >= a.min_mask:
                 ious[t] = iou(project_mask(surf, pose, K, H, W), mask, hand)
             poses[t], status[t] = pose, st
@@ -395,6 +523,8 @@ def main():
     info = {"video": a.video, "mesh": str(mesh_path.relative_to(ROOT)), "start_frame": start, "start_mode": a.start,
             "registrations": reg_log, "rgb_recovery": a.rgb_recovery,
             "rgb_penalty_weight": a.rgb_penalty_weight,
+            "color_check_every": a.color_check_every, "color_gain": a.color_gain,
+            "color_iou_tol": a.color_iou_tol, "color_checks": color_log,
             "status_counts": counts, "iou_mean": float(ious[ious > 0].mean()),
             "iou_p10": float(np.percentile(ious[ious > 0], 10)),
             "low_iou_frames": [int(t) for t in np.where((ious > 0) & (ious < 0.5))[0]][:50],
