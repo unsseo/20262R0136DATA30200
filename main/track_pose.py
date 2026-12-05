@@ -286,6 +286,10 @@ def main():
                         "hypotheses by mesh-color agreement (0 = off)")
     p.add_argument("--color-gain", type=float, default=0.25,
                    help="color correlation a hypothesis must add over the tracked pose to replace it")
+    p.add_argument("--color-max-deg", type=float, default=120.0,
+                   help="largest rotation from the tracked pose for a color-based replacement: a "
+                        "near-180 deg jump is a symmetric flip, not motion, and grading is relative "
+                        "to the start pose")
     p.add_argument("--color-iou-tol", type=float, default=0.03,
                    help="largest silhouette IoU loss allowed for a color-based replacement")
     a = p.parse_args()
@@ -440,6 +444,9 @@ def main():
         cands = np.stack([(est.poses[i] @ tf).data.cpu().numpy() for i in range(n)])
         best = None
         for i, c in enumerate(cands):
+            rel = pose[:3, :3].T @ c[:3, :3]
+            if np.degrees(np.arccos(np.clip((np.trace(rel) - 1) / 2, -1, 1))) > a.color_max_deg:
+                continue
             c_iou = iou(project_mask(surf, c, K, H, W), mask, hand)
             if c_iou < tracked_iou - a.color_iou_tol:
                 continue
@@ -524,6 +531,7 @@ def main():
             "registrations": reg_log, "rgb_recovery": a.rgb_recovery,
             "rgb_penalty_weight": a.rgb_penalty_weight,
             "color_check_every": a.color_check_every, "color_gain": a.color_gain,
+            "color_max_deg": a.color_max_deg,
             "color_iou_tol": a.color_iou_tol, "color_checks": color_log,
             "status_counts": counts, "iou_mean": float(ious[ious > 0].mean()),
             "iou_p10": float(np.percentile(ious[ious > 0], 10)),

@@ -54,6 +54,37 @@ def penetration(result, glb):
     return np.maximum(0, -sd.min(1)), np.sort(np.abs(sd), 1)[:, :20].mean(1)
 
 
+def push_out(result, glb, frames, limits, max_shift_m, iterations=8):
+    """Smallest rigid hand translation (camera frame) per frame that brings the deepest
+    penetration down to its limit; frames that need more than max_shift_m get None."""
+    mesh = trimesh.load(glb, force="mesh")
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(np.asarray(mesh.vertices, np.float32)),
+                        o3d.core.Tensor(np.asarray(mesh.faces, np.uint32)))
+    R = rot6d_to_R(np.array(result["object"]["rot6d"]))
+    t = np.array(result["object"]["transl"])
+    V = np.array(result["mano"]["vertices"])
+    shifts = {}
+    for f, limit in zip(frames, limits):
+        shift = np.zeros(3)
+        for _ in range(iterations):
+            local = ((V[f] + shift - t[f]) @ R[f]).astype(np.float32)
+            sd = scene.compute_signed_distance(o3d.core.Tensor(local)).numpy() * 1000
+            if -sd.min() <= limit:
+                break
+            inside = sd < 0
+            closest = scene.compute_closest_points(o3d.core.Tensor(local[inside]))["points"].numpy()
+            outward = ((closest - local[inside]) * (-sd[inside])[:, None]).sum(0)
+            n = R[f] @ (outward / max(np.linalg.norm(outward), 1e-9))
+            shift = shift + n * ((-sd.min() - limit) + 0.5) / 1000
+        else:
+            shift = None
+        if shift is not None and np.linalg.norm(shift) > max_shift_m:
+            shift = None
+        shifts[f] = shift
+    return shifts
+
+
 def interaction(result, glb):
     depth, gap = penetration(result, glb)
     return {"penetration_gt5mm": float(np.mean(depth > 5)), "penetration_median_mm": float(np.median(depth)),
@@ -64,10 +95,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--mode", choices=("all", "safe"), default="all",
+    parser.add_argument("--mode", choices=("all", "safe", "shift"), default="all",
                         help="safe: keep the optimized fingers in frames where the HaPTIC fingers "
                              "penetrate more than max(--pen-limit-mm, optimized penetration)")
     parser.add_argument("--pen-limit-mm", type=float, default=5.0)
+    parser.add_argument("--max-shift-mm", type=float, default=15.0,
+                        help="shift: largest rigid hand translation used to undo a penetration; "
+                             "frames needing more keep the optimized fingers")
     args = parser.parse_args()
     case = args.output_dir.resolve()
     results = case / "results"
@@ -103,9 +137,26 @@ def main():
             kept = depth > np.maximum(args.pen_limit_mm, optimized_depth)
             pose[kept, 3:] = optimized_pose[kept, 3:]
             forward(pose)
+        shifted = np.zeros(len(pose), bool)
+        if args.mode == "shift":
+            depth, _ = penetration(result, results / f"{video}.glb")
+            limits = np.maximum(args.pen_limit_mm, optimized_depth)
+            frames = np.flatnonzero(depth > limits)
+            shifts = push_out(result, results / f"{video}.glb", frames, limits[frames], args.max_shift_mm / 1000)
+            transl = np.array(result["mano"]["transl"])
+            for f, shift in shifts.items():
+                if shift is None:
+                    kept[f] = True
+                    pose[f, 3:] = optimized_pose[f, 3:]
+                else:
+                    shifted[f] = True
+                    transl[f] += shift
+            result["mano"]["transl"] = r(transl)
+            forward(pose)
         (results / f"{video}.json").write_text(json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n")
         report[video] = {"finger_change_from_haptic_rad": finger_change,
-                         "optimized_fingers_kept_fraction": float(kept.mean()), "before": before,
+                         "optimized_fingers_kept_fraction": float(kept.mean()),
+                         "shifted_fraction": float(shifted.mean()), "before": before,
                          "after": interaction(result, results / f"{video}.glb")}
         print(video, json.dumps(report[video]), flush=True)
     (case / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
