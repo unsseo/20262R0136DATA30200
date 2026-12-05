@@ -1,0 +1,67 @@
+diff --git a/demo.py b/demo.py
+index ac52037..75a80ae 100644
+--- a/demo.py
++++ b/demo.py
+@@ -9,6 +9,7 @@ from inference import Inference, load_image, load_single_mask
+ tag = "hf"
+ config_path = f"checkpoints/{tag}/pipeline.yaml"
+ inference = Inference(config_path, compile=False)
++inference._pipeline.decode_formats = ["gaussian"]
+ 
+ # load image (RGBA only, mask is embedded in the alpha channel)
+ image = load_image("notebook/images/shutterstock_stylish_kidsroom_1640806567/image.png")
+diff --git a/sam3d_objects/pipeline/inference_pipeline.py b/sam3d_objects/pipeline/inference_pipeline.py
+index d34d5c2..58e2a04 100644
+--- a/sam3d_objects/pipeline/inference_pipeline.py
++++ b/sam3d_objects/pipeline/inference_pipeline.py
+@@ -542,7 +542,7 @@ class InferencePipeline:
+         )
+         if "mesh" in outputs:
+             glb = postprocessing_utils.to_glb(
+-                outputs["gaussian"][0],
++                (outputs["gaussian"][0] if "gaussian" in outputs else None),
+                 outputs["mesh"][0],
+                 # Optional parameters
+                 simplify=0.95,  # Ratio of triangles to remove in the simplification process
+diff --git a/sam3d_objects/pipeline/inference_pipeline_pointmap.py b/sam3d_objects/pipeline/inference_pipeline_pointmap.py
+index f557834..a0b6e47 100644
+--- a/sam3d_objects/pipeline/inference_pipeline_pointmap.py
++++ b/sam3d_objects/pipeline/inference_pipeline_pointmap.py
+@@ -454,6 +454,37 @@ class InferencePipelinePointMap(InferencePipeline):
+                 inference_steps=stage2_inference_steps,
+                 use_distillation=use_stage2_distillation,
+             )
++            # Free GPU memory before mesh decoding.
++            import gc
++
++            for name in [
++                "ss_generator",
++                "slat_generator",
++                "ss_encoder",
++                "ss_decoder",
++                "slat_decoder_gs",
++                "slat_decoder_gs_4",
++            ]:
++                model = self.models[name]
++                if model is not None:
++                    model.cpu()
++
++            for embedder in self.condition_embedders.values():
++                if isinstance(embedder, torch.nn.Module):
++                    embedder.cpu()
++
++            gc.collect()
++            torch.cuda.empty_cache()
++
++            print(
++                "[MEMORY] Before decoding:",
++                round(torch.cuda.memory_allocated() / 1024**3, 2),
++                "GiB allocated /",
++                round(torch.cuda.memory_reserved() / 1024**3, 2),
++                "GiB reserved",
++                flush=True,
++            )
++
+             outputs = self.decode_slat(
+                 slat, self.decode_formats if decode_formats is None else decode_formats
+             )

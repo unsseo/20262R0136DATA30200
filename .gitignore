@@ -19,3 +19,11 @@ __pycache__/
 *.ckpt
 *.safetensors
 checkpoints/
+
+# Local GPU workspace
+/.venv-*/
+/.vscode/
+/data/*.mp4
+/outputs/
+/submodules/*/
+/main.zip

@@ -1,0 +1,26 @@
+# Shared processing parameters. Object prompts are foreground pixels (x, y)
+# on frame 0. The course allows point prompts and SAM 3D representative frames.
+# When sam3d_frame is null, choose the largest object mask that the hand does not touch.
+
+videos:
+  easy_01:   {object_points: [[350, 212], [337, 218], [362, 207]], sam3d_frame: null}
+  easy_02:   {object_points: [[383, 218], [401, 219], [368, 216]], sam3d_frame: 11}
+  normal_01: {object_points: [[380, 221], [400, 223], [390, 222]], sam3d_frame: null}
+  normal_02: {object_points: [[325, 249], [309, 254], [341, 249]], sam3d_frame: null}
+  hard_01:   {object_points: [[290, 257], [293, 246], [297, 232]], sam3d_frame: null}
+  hard_02:   {object_points: [[397, 166], [406, 169], [415, 173]], sam3d_frame: null}
+
+# Python environment per stage (relative to the project root)
+envs:
+  sam3: .venv-sam3/bin/python
+  sam3d: .venv-sam3d/bin/python
+  moge: .venv-moge/bin/python
+  haptic: .venv-haptic/bin/python
+  fpose: .venv-fpose/bin/python
+
+# Hand masks: "per_frame" (main/segment_hand.py) or "tracking" (main/track_hand.py);
+# both write outputs/sam3_hand/<video>/.
+hand_mask: tracking
+
+# Preserve the object-only depth trajectory through the common joint refinement stage.
+freeze_joint_object_depth: true

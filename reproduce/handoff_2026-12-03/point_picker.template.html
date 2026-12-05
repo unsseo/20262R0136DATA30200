@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DATA302 물체 포인트 선택</title>
+<style>
+body { font: 16px system-ui, sans-serif; margin: 2rem auto; max-width: 68rem; padding: 0 1rem; }
+#frames { display:grid; grid-template-columns:repeat(auto-fit,minmax(19rem,1fr)); gap:1.25rem; }
+article header { display:flex; align-items:center; justify-content:space-between; margin-bottom:.4rem; }
+canvas { width:100%; height:auto; cursor:crosshair; display:block; }
+button { font:inherit; padding:.35rem .7rem; cursor:pointer; }
+textarea { display:block; width:100%; min-height:8rem; margin-top:.7rem; }
+.actions { margin:1rem 0; }
+</style>
+<h1>DATA302 물체 포인트 선택</h1>
+<p>각 영상의 첫 프레임에서 물체 내부를 1~3곳 누르세요. 손과 배경은 피하세요. 선택한 좌표를 JSON으로 내려받아 채팅에 첨부하세요.</p>
+<div id="frames"></div>
+<p class="actions"><button id="download" disabled>object_points.json 내려받기</button></p>
+<label for="coords">선택한 좌표</label>
+<textarea id="coords" readonly></textarea>
+<script>
+const frames = __FRAME_JSON__;
+const points = Object.fromEntries(Object.keys(frames).map(name => [name, []]));
+const coords = document.querySelector('#coords');
+const download = document.querySelector('#download');
+function update() {
+  coords.value = JSON.stringify(points, null, 2);
+  download.disabled = Object.values(points).some(values => values.length === 0);
+}
+for (const [name, encoded] of Object.entries(frames)) {
+  const article = document.createElement('article');
+  const header = document.createElement('header');
+  const label = document.createElement('strong');
+  label.textContent = name;
+  const undo = document.createElement('button');
+  undo.textContent = '실행 취소';
+  header.append(label, undo);
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('aria-label', name + ' 첫 프레임의 물체 포인트 선택');
+  article.append(header, canvas);
+  document.querySelector('#frames').append(article);
+  const image = new Image();
+  const context = canvas.getContext('2d');
+  function draw() {
+    context.drawImage(image, 0, 0);
+    points[name].forEach(([x,y]) => {
+      context.beginPath();
+      context.arc(x, y, 7, 0, Math.PI*2);
+      context.fillStyle = '#23df94';
+      context.fill();
+      context.strokeStyle = '#092117';
+      context.lineWidth = 2;
+      context.stroke();
+    });
+    label.textContent = name + ' (' + points[name].length + '/3)';
+    undo.disabled = points[name].length === 0;
+    update();
+  }
+  image.onload = () => {
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    draw();
+  };
+  image.src = 'data:image/jpeg;base64,' + encoded;
+  canvas.addEventListener('click', event => {
+    if (points[name].length >= 3) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.min(canvas.width - 1, Math.max(0, Math.floor((event.clientX-rect.left)*canvas.width/rect.width)));
+    const y = Math.min(canvas.height - 1, Math.max(0, Math.floor((event.clientY-rect.top)*canvas.height/rect.height)));
+    points[name].push([x,y]);
+    draw();
+  });
+  undo.addEventListener('click', () => { points[name].pop(); draw(); });
+}
+download.addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([coords.value], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'object_points.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+</script>
+</html>
